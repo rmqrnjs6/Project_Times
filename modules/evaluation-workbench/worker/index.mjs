@@ -24,20 +24,29 @@ async function runProvider(provider,prompt,env,upstreamFetch){const config=confi
  const reader=response.body?.getReader();let text='',bytes=0;const decoder=new TextDecoder();if(!reader)throw new Error('empty_response');while(true){const chunk=await reader.read();if(chunk.done)break;bytes+=chunk.value.byteLength;if(bytes>262144){await reader.cancel();throw new Error('response_too_large')}text+=decoder.decode(chunk.value,{stream:true})}text+=decoder.decode();const parsed=provider.id==='qwen'&&response.headers.get('content-type')?.includes('text/event-stream')?parseStream(text):parseCompletion(JSON.parse(text));return {id:provider.id,model:provider.model,...parsed};
  }catch{return {id:provider.id,model:provider.model,status:controller.signal.aborted?'timeout':'failed',text:controller.signal.aborted?'45초 제한으로 응답 대기를 중단했습니다. 서버 측 과금 중단은 보장되지 않습니다.':'응답 처리에 실패했습니다. 자동 재시도하지 않습니다.'};}finally{clearTimeout(timeout)}
 }
-export function createWorker({assets={},upstreamFetch=(...args)=>fetch(...args)}={}){return {async fetch(request,env={}){
+// Best-effort provider-attempt limit per running worker instance, not a persistent spending cap.
+const WINDOW_MS=60000, MAX_PROVIDER_ATTEMPTS=10;
+export function createWorker({assets={},upstreamFetch=(...args)=>fetch(...args)}={}){
+ let attempts=[],inFlight=false;
+ return {async fetch(request,env={}){
  const url=new URL(request.url);const owner=isOwner(request,env);const ready=PROVIDERS.map(p=>({id:p.id,name:p.name,model:p.model,...configuration(p,env)}));
- if(url.pathname==='/api/integrations'&&request.method==='GET')return json({owner,owner_configured:!!env.MODEL_OWNER_EMAIL,providers:ready.map(({endpoint,...p})=>p),limits:{prompt_chars:2000,max_output_tokens:1024,timeout_seconds:45,automatic_retries:0},external_verifiers:{sympy:false,lean:false}});
+ if(url.pathname==='/api/integrations'&&request.method==='GET')return json({owner,owner_configured:!!env.MODEL_OWNER_EMAIL,providers:ready.map(({endpoint,...p})=>p),limits:{prompt_chars:2000,max_output_tokens:1024,timeout_seconds:45,automatic_retries:0,provider_attempts_per_minute_per_instance:MAX_PROVIDER_ATTEMPTS,max_concurrent_requests_per_instance:1},external_verifiers:{sympy:false,lean:false}});
  if(url.pathname==='/api/solve'&&request.method==='POST'){
   if(!owner)return json({error:'owner_required',message:'모델 실행은 사이트 소유자 로그인 후 사용할 수 있습니다.'},403);
   if(request.headers.get('origin')!==url.origin)return json({error:'origin_rejected'},403);
   if(!request.headers.get('content-type')?.startsWith('application/json'))return json({error:'json_required'},415);
   if(Number(request.headers.get('content-length')??0)>12000)return json({error:'body_too_large'},413);
   let body;try{const raw=await request.text();if(new TextEncoder().encode(raw).length>12000)return json({error:'body_too_large'},413);body=JSON.parse(raw)}catch{return json({error:'invalid_json'},400)}
+  if(!body||typeof body!=='object'||Array.isArray(body))return json({error:'invalid_json'},400);
   if(typeof body.prompt!=='string'||!body.prompt.trim()||body.prompt.length>2000)return json({error:'invalid_prompt'},400);
   if(body.confirm_cost!==true)return json({error:'cost_confirmation_required',message:'사용량 과금 가능성을 확인한 뒤 실행해 주세요.'},400);
   if(!Array.isArray(body.providers)||body.providers.length<1||body.providers.length>3||new Set(body.providers).size!==body.providers.length||body.providers.some(id=>!PROVIDERS.some(p=>p.id===id)))return json({error:'invalid_providers'},400);
   const requested=PROVIDERS.filter(p=>body.providers.includes(p.id));if(!requested.some(p=>configuration(p,env).ready))return json({error:'no_configured_provider',message:'등록된 API 키가 없습니다. 외부 호출은 실행되지 않았습니다.'},503);
-  const results=await Promise.all(requested.map(p=>runProvider(p,body.prompt.trim(),env,upstreamFetch)));
+  const chargeable=requested.filter(p=>configuration(p,env).ready).length;
+  const now=Date.now();attempts=attempts.filter(t=>t>now-WINDOW_MS);
+  if(inFlight||attempts.length+chargeable>MAX_PROVIDER_ATTEMPTS)return json({error:'request_budget_exceeded',message:'호출 예산 또는 동시 실행 한도에 도달했습니다. 잠시 후 다시 시도해 주세요.'},429);
+  attempts.push(...Array(chargeable).fill(now));inFlight=true;
+  let results;try{results=await Promise.all(requested.map(p=>runProvider(p,body.prompt.trim(),env,upstreamFetch)));}finally{inFlight=false;}
   return json({results,calculation_status:'not_externally_verified',verification:'모델 풀이입니다. SymPy·Lean 검증을 실행하지 않았습니다.',created_at:new Date().toISOString()});
  }
  if(url.pathname.startsWith('/api/'))return json({error:'not_found'},404);

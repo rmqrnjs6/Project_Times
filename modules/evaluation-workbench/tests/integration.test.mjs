@@ -13,3 +13,24 @@ test('SSE handles reasoning-only chunks and trailing usage without exposing reas
 test('provider error is isolated, redacted and never retried',async()=>{let calls=0;const w=createWorker({upstreamFetch:async url=>{calls++;return url.includes('deepseek')?new Response('sensitive '+env.DEEPSEEK_API_KEY,{status:429}):completion()}});const data=await(await w.fetch(request(),env)).json();assert.equal(calls,3);assert.equal(data.results[0].status,'failed');assert.equal(data.results[1].status,'succeeded');assert(!JSON.stringify(data).includes(env.DEEPSEEK_API_KEY))});
 test('workspace endpoint accepts only allowed HTTPS provider hosts',()=>{assert.equal(qwenEndpoint(env.QWEN_BASE_URL),env.QWEN_BASE_URL+'/chat/completions');for(const url of ['http://dashscope.aliyuncs.com/compatible-mode/v1','https://evil.test/compatible-mode/v1','https://dashscope.aliyuncs.com.evil.test/compatible-mode/v1','https://user:pass@dashscope.aliyuncs.com/compatible-mode/v1','https://dashscope.aliyuncs.com/compatible-mode/v1?key=secret'])assert.equal(qwenEndpoint(url),null)});
 test('assets are served with CSP; private source is inaccessible',async()=>{const w=createWorker({assets:{'/index.html':{body:'<h1>Test</h1>',type:'text/html'}}});const r=await w.fetch(new Request('https://example.test/'));assert.equal(r.status,200);assert(r.headers.get('content-security-policy').includes("connect-src 'self'"));assert.equal((await w.fetch(new Request('https://example.test/worker/index.mjs'))).status,404)});
+
+test('JSON null or an array is rejected without calling upstream',async()=>{
+ let calls=0;const w=createWorker({upstreamFetch:async()=>{calls++;return completion()}});
+ for(const data of [null,[],42])assert.equal((await w.fetch(request(data),env)).status,400);
+ assert.equal(calls,0);
+});
+test('provider budget prevents repeated requests before upstream',async()=>{
+ let calls=0;
+ const w=createWorker({upstreamFetch:async()=>{calls++;return completion()}});
+ for(let i=0;i<3;i++)assert.equal((await w.fetch(request(body),env)).status,200);
+ assert.equal((await w.fetch(request(body),env)).status,429);
+ assert.equal(calls,9);
+});
+test('concurrent evaluation is rejected before a second provider dispatch',async()=>{
+ let release;const gate=new Promise(resolve=>{release=resolve});let began;const started=new Promise(resolve=>{began=resolve});
+ let calls=0;const w=createWorker({upstreamFetch:async()=>{calls++;began();await gate;return completion()}});
+ const first=w.fetch(request({...body,providers:['deepseek']}),env);
+ await started;
+ try{assert.equal((await w.fetch(request({...body,providers:['deepseek']}),env)).status,429);assert.equal(calls,1)}
+ finally{release();await first}
+});

@@ -15,3 +15,18 @@ test('risk is inverted once and all normalized boundaries remain bounded',()=>{
 test('missing and invalid raw scores cannot silently become a score',()=>{
  for(const value of [null,[],[80,80,80], [80,80,80,80,80,null],[101,0,0,0,0,0],[-1,0,0,0,0,0],[NaN,0,0,0,0,0],[Infinity,0,0,0,0,0],[.0001,0,0,0,0,0]])assert.throws(()=>scoreQ6(value),TypeError);
 });
+
+test('sparse arrays and noncanonical precision are rejected',()=>{
+ for(const raw of [Array(6),[1,,3,4,5,6],[0.30000000000001,1,2,3,4,5]])assert.throws(()=>scoreQ6(raw),TypeError);
+});
+test('browser and CommonJS arithmetic remain identical over valid and invalid inputs',()=>{
+ const fs=require('node:fs'), vm=require('node:vm'), path=require('node:path');
+ const ctx=vm.createContext({module:{exports:{}}});
+ vm.runInContext(fs.readFileSync(path.join(__dirname,'../public/scoring.js'),'utf8'),ctx);
+ const browser=ctx.module.exports.scoreQ6;
+ for(let i=0;i<=1000;i++){
+   const raw=Array.from({length:6},(_,j)=>((i*71+j*1337)%100001)/1000);
+   assert.equal(JSON.stringify(browser(raw)),JSON.stringify(scoreQ6(raw)));
+ }
+ assert.throws(()=>browser(Array(6)),{name:'TypeError'});
+});
